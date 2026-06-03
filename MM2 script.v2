@@ -1,0 +1,1107 @@
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TeleportService = game:GetService("TeleportService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local SETTINGS_FILE = "mm2_hub_settings.json"
+local function safeReadSettings()
+	if not isfile or not readfile or not isfile(SETTINGS_FILE) then
+		return {}
+	end
+	local ok, data = pcall(function()
+		return HttpService:JSONDecode(readfile(SETTINGS_FILE))
+	end)
+	if ok and type(data) == "table" then
+		return data
+	end
+	return {}
+end
+local function safeWriteSettings(tbl)
+	if not writefile then return end
+	pcall(function()
+		local json = HttpService:JSONEncode(tbl)
+		writefile(SETTINGS_FILE, json)
+	end)
+end
+local saved = safeReadSettings()
+local XrayKeyName = saved.XrayKey or "X"
+local XrayKey = Enum.KeyCode[XrayKeyName] or Enum.KeyCode.X
+local AimbotEnabled = saved.AimbotEnabled == true
+local AimbotKey = saved.AimbotKey or "E"
+local AimbotFOV = saved.AimbotFOV or 150
+local AimbotSmoothness = saved.AimbotSmoothness or 5
+local AimbotTeamCheck = saved.AimbotTeamCheck == true
+local AimbotVisibleCheck = saved.AimbotVisibleCheck == true
+local AimbotFOVDraw = saved.AimbotFOVDraw == true
+local AutoCoinFarmEnabled = saved.AutoCoinFarmEnabled == true
+local AutoCoinFarmKey = saved.AutoCoinFarmKey or "C"
+local CoinCollectionRadius = saved.CoinCollectionRadius or 20
+local CoinBagCapacity = saved.CoinBagCapacity or 100
+local UseTeleport = saved.UseTeleport == true
+local CollectedCoins = 0
+local BucketSize = 50
+local CoinBuckets = {}
+local CoinToBucket = setmetatable({}, { __mode = "k" })
+local function GetBucketKey(position)
+	local bx = math.floor(position.X / BucketSize)
+	local by = math.floor(position.Y / BucketSize)
+	local bz = math.floor(position.Z / BucketSize)
+	return bx .. ":" .. by .. ":" .. bz
+end
+local function InsertCoin(coin)
+	if not coin or not coin.Parent then return end
+	local key = GetBucketKey(coin.Position)
+	local bucket = CoinBuckets[key]
+	if not bucket then
+		bucket = {}
+		CoinBuckets[key] = bucket
+	end
+	bucket[coin] = true
+	CoinToBucket[coin] = key
+end
+local function RemoveCoinFromBuckets(coin)
+	local key = CoinToBucket[coin]
+	if not key then return end
+	local bucket = CoinBuckets[key]
+	if bucket then
+		bucket[coin] = nil
+		if next(bucket) == nil then
+			CoinBuckets[key] = nil
+		end
+	end
+	CoinToBucket[coin] = nil
+end
+local function ClearCoinBuckets()
+	CoinBuckets = {}
+	CoinToBucket = setmetatable({}, { __mode = "k" })
+end
+local function QueryNearbyCoins(position, radius)
+	local results = {}
+	local r = math.max(1, math.ceil(radius / BucketSize))
+	local bx = math.floor(position.X / BucketSize)
+	local by = math.floor(position.Y / BucketSize)
+	local bz = math.floor(position.Z / BucketSize)
+	for dx = -r, r do
+		for dy = -r, r do
+			for dz = -r, r do
+				local key = (bx + dx) .. ":" .. (by + dy) .. ":" .. (bz + dz)
+				local bucket = CoinBuckets[key]
+				if bucket then
+					for coin in pairs(bucket) do
+						if coin and coin.Parent then
+							local d = (position - coin.Position).Magnitude
+							if d <= radius then
+								table.insert(results, coin)
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return results
+end
+local touchedCoins = setmetatable({}, { __mode = "k" })
+local positionChangeConnections = setmetatable({}, { __mode = "kv" })
+local descendantAddedConn, descendantRemovingConn
+local COIN_NAMES = {
+	["coin"] = true,
+	["coins"] = true,
+	["goldcoin"] = true,
+	["silvercoin"] = true,
+	["coin_gold"] = true,
+	["coin_silver"] = true,
+	["moneybag"] = true,
+	["bag"] = true,
+}
+local function IsCoin(obj)
+	if not obj or not obj.Parent then return false end
+	if not obj:IsA("BasePart") then return false end
+	local nameLower = obj.Name:lower():gsub("%s+", "")
+	if COIN_NAMES[nameLower] then return true end
+	if nameLower:find("coin") then return true end
+	local size = obj.Size
+	local isSmall = size.X < 3 and size.Y < 3 and size.Z < 3
+	if isSmall then
+		local c = obj.Color
+		local isGolden = c.R > 0.7 and c.G > 0.5 and c.B < 0.3
+		if isGolden then return true end
+	end
+	return false
+end
+local KnownMapNames = {
+	"airport", "ancient", "bank", "base", "bio lab", "blacksite", "canal", "castle", "christmas",
+	"clinic", "cruise", "crypt", "factory", "future", "hospital", "house", "hotel", "lab", "mansion",
+	"military base", "mine", "office", "outpost", "pirate ship", "research lab", "sanctuary", "school",
+	"spaceship", "station", "subway", "the bank", "the manor", "the mine", "the office", "the outpost",
+	"the school", "train", "underpass", "warehouse", "waterpark", "western",
+}
+local MapAlias = {
+	["the bank"] = "bank",
+	["the manor"] = "mansion",
+	["the mine"] = "mine",
+	["the office"] = "office",
+	["the outpost"] = "outpost",
+	["the school"] = "school",
+}
+local KnownMapLookup = {}
+for _, name in ipairs(KnownMapNames) do
+	KnownMapLookup[name] = name
+	KnownMapLookup[name:gsub("%s+", "")] = name
+end
+for alias, target in pairs(MapAlias) do
+	KnownMapLookup[alias] = target
+	KnownMapLookup[alias:gsub("%s+", "")] = target
+end
+local function NormalizeName(value)
+	return tostring(value or ""):lower():gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " ")
+end
+local function FindMapName(name)
+	local normalized = NormalizeName(name)
+	if normalized == "" then
+		return nil
+	end
+	if KnownMapLookup[normalized] then
+		return KnownMapLookup[normalized]
+	end
+	local compact = normalized:gsub("%s+", "")
+	return KnownMapLookup[compact]
+end
+local function GetCurrentMapName()
+	for _, key in ipairs({"CurrentMap", "Map", "CurrentLevel"}) do
+		local container = workspace:FindFirstChild(key)
+		if container then
+			if container:IsA("StringValue") then
+				return FindMapName(container.Value)
+			elseif container:IsA("ValueBase") then
+				return FindMapName(container.Value)
+			end
+		end
+	end
+	for _, child in ipairs(workspace:GetChildren()) do
+		local mapName = FindMapName(child.Name)
+		if mapName then
+			return mapName
+		end
+	end
+	for _, descendant in ipairs(workspace:GetDescendants()) do
+		if descendant:IsA("Model") or descendant:IsA("Folder") then
+			local mapName = FindMapName(descendant.Name)
+			if mapName then
+				return mapName
+			end
+		end
+	end
+	return nil
+end
+local function GetCoinMapName(coin)
+	if not coin then
+		return nil
+	end
+	local attrName = coin:GetAttribute("Map") or coin:GetAttribute("map") or coin:GetAttribute("MapName")
+	if attrName then
+		return FindMapName(attrName)
+	end
+	for _, child in ipairs(coin:GetChildren()) do
+		local childName = NormalizeName(child.Name)
+		if childName:find("map") then
+			if child:IsA("StringValue") or child:IsA("IntValue") or child:IsA("NumberValue") or child:IsA("BoolValue") then
+				return FindMapName(child.Value)
+			elseif child:IsA("ObjectValue") and child.Value then
+				return FindMapName(child.Value.Name)
+			end
+		end
+	end
+	local parent = coin.Parent
+	while parent and parent ~= workspace do
+		local parentMap = FindMapName(parent.Name)
+		if parentMap then
+			return parentMap
+		end
+		parent = parent.Parent
+	end
+	return nil
+end
+local function CoinMatchesCurrentMap(coin, currentMap)
+	if not currentMap then
+		return true
+	end
+	local coinMap = GetCoinMapName(coin)
+	return not coinMap or coinMap == currentMap
+end
+local function FindAnyCoinContainer()
+	for _, v in ipairs(workspace:GetDescendants()) do
+		if v:IsA("Folder") or v:IsA("Model") then
+			if v.Name == "CoinContainer" then
+				return v
+			end
+		end
+	end
+	return nil
+end
+local function FindMapObject(currentMap)
+	if not currentMap then
+		return nil
+	end
+	local normalizedTarget = NormalizeName(currentMap)
+	for _, child in ipairs(workspace:GetChildren()) do
+		if NormalizeName(child.Name) == normalizedTarget or NormalizeName(child.Name):gsub("%s+", "") == normalizedTarget:gsub("%s+", "") then
+			return child
+		end
+	end
+	return nil
+end
+local function FindCoinContainerInMap(mapObject)
+	if not mapObject then
+		return nil
+	end
+	local containerNames = {"CoinContainer", "Coins", "container", "Container"}
+	for _, name in ipairs(containerNames) do
+		local container = mapObject:FindFirstChild(name, true)
+		if container then
+			return container
+		end
+	end
+	return nil
+end
+local function GetCoinContainer()
+	local mansion = workspace:FindFirstChild("Mansion2")
+	if mansion then
+		local container = mansion:FindFirstChild("CoinContainer")
+		if container then
+			return container
+		end
+	end
+	local currentMap = GetCurrentMapName()
+	if currentMap then
+		local mapObject = FindMapObject(currentMap)
+		if mapObject then
+			local container = FindCoinContainerInMap(mapObject)
+			if container then
+				return container
+			end
+		end
+	end
+	return workspace:FindFirstChild("CoinContainer") or FindAnyCoinContainer()
+end
+local populateCoins, attachDynamicListeners, cleanupAutofarm
+local function IsBagFull()
+	return CollectedCoins >= (CoinBagCapacity or 0)
+end
+local function ResetCollectedCoins()
+	CollectedCoins = 0
+end
+local ChamsESPEnabled = saved.ChamsESPEnabled ~= false
+local RoleESPEnabled = saved.RoleESPEnabled ~= false
+local GunESPEnabled = saved.GunESPEnabled ~= false
+local XrayEnabled = saved.XrayEnabled == true
+local function SaveAllSettings()
+	safeWriteSettings({
+		XrayKey = XrayKey.Name,
+		AimbotKey = AimbotKey,
+		AimbotEnabled = AimbotEnabled,
+		AimbotFOV = AimbotFOV,
+		AimbotSmoothness = AimbotSmoothness,
+		AimbotTeamCheck = AimbotTeamCheck,
+		AimbotVisibleCheck = AimbotVisibleCheck,
+		AimbotFOVDraw = AimbotFOVDraw,
+		ChamsESPEnabled = ChamsESPEnabled,
+		RoleESPEnabled = RoleESPEnabled,
+		GunESPEnabled = GunESPEnabled,
+		XrayEnabled = XrayEnabled,
+		AutoCoinFarmEnabled = AutoCoinFarmEnabled,
+		AutoCoinFarmKey = AutoCoinFarmKey,
+		CoinCollectionRadius = CoinCollectionRadius,
+		CoinBagCapacity = CoinBagCapacity,
+		UseTeleport = UseTeleport,
+	})
+end
+local RoleCache = {}
+local function RemoveChamsESP()
+	for _,player in pairs(Players:GetPlayers()) do
+		if player.Character then
+			local esp = player.Character:FindFirstChild("ChamsESP")
+			if esp then esp:Destroy() end
+		end
+	end
+end
+local function RemoveGunESP()
+	for _,v in pairs(workspace:GetDescendants()) do
+		if v.Name == "GunESP" then
+			v:Destroy()
+		end
+	end
+end
+local xrayCache = {}
+local xrayConn
+local gunDropConn
+local playerGuiConn
+local characterAddedConn
+local function IsPlayerPart(part)
+	for _,p in pairs(Players:GetPlayers()) do
+		if p.Character and part:IsDescendantOf(p.Character) then
+			return true
+		end
+	end
+	return false
+end
+local function ApplyXrayToPart(part)
+	if not part:IsA("BasePart") then return end
+	if IsPlayerPart(part) then return end
+	if xrayCache[part] == nil then
+		xrayCache[part] = part.LocalTransparencyModifier
+	end
+	part.LocalTransparencyModifier = 0.65
+end
+local function EnableXray()
+	for _,v in pairs(workspace:GetDescendants()) do
+		ApplyXrayToPart(v)
+	end
+	if xrayConn then xrayConn:Disconnect() end
+	xrayConn = workspace.DescendantAdded:Connect(function(v)
+		ApplyXrayToPart(v)
+	end)
+end
+local function DisableXray()
+	if xrayConn then xrayConn:Disconnect() end
+	xrayConn = nil
+	for part, old in pairs(xrayCache) do
+		if part and part.Parent then
+			part.LocalTransparencyModifier = old
+		end
+	end
+	xrayCache = {}
+end
+local function ParseRoleText(t)
+	t = (t or ""):lower()
+	if t:find("murder") then return "Murderer" end
+	if t:find("sheriff") then return "Sheriff" end
+	if t:find("innocent") then return "Innocent" end
+	return nil
+end
+local function SetLocalRole(role)
+	if role then
+		RoleCache[LocalPlayer] = role
+	end
+end
+local function HookRoleLabel(lbl)
+	if not lbl or not lbl:IsA("TextLabel") then return end
+	local role = ParseRoleText(lbl.Text)
+	if role then SetLocalRole(role) end
+	lbl:GetPropertyChangedSignal("Text"):Connect(function()
+		local r = ParseRoleText(lbl.Text)
+		if r then SetLocalRole(r) end
+	end)
+end
+local function ScanRoleLabel()
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	if not pg then return end
+	for _,d in ipairs(pg:GetDescendants()) do
+		if d.Name == "Role" and d:IsA("TextLabel") then
+			HookRoleLabel(d)
+		end
+	end
+end
+local function HookPlayerGui()
+	local pg = LocalPlayer:WaitForChild("PlayerGui", 10)
+	if not pg then return end
+	if playerGuiConn then
+		playerGuiConn:Disconnect()
+	end
+	playerGuiConn = pg.DescendantAdded:Connect(function(d)
+		if d.Name == "Role" and d:IsA("TextLabel") then
+			HookRoleLabel(d)
+		end
+	end)
+	ScanRoleLabel()
+end
+HookPlayerGui()
+if characterAddedConn then
+	characterAddedConn:Disconnect()
+end
+characterAddedConn = LocalPlayer.CharacterAdded:Connect(function()
+	task.wait(0.5)
+	ScanRoleLabel()
+end)
+local function GetMurdererV1()
+	for _,v in pairs(Players:GetPlayers()) do
+		if v.Character and (v.Character:FindFirstChild("Knife") or (v:FindFirstChild("Backpack") and v.Backpack:FindFirstChild("Knife"))) then
+			return v.Character
+		end
+	end
+end
+local function GetSheriffV1()
+	for _,v in pairs(Players:GetPlayers()) do
+		if v.Character and (v.Character:FindFirstChild("Gun") or (v:FindFirstChild("Backpack") and v.Backpack:FindFirstChild("Gun"))) then
+			return v.Character
+		end
+	end
+end
+local function ResolveRoleFromCache(char)
+	for plr, role in pairs(RoleCache) do
+		if plr.Character == char then
+			return role
+		end
+	end
+	return nil
+end
+local function GetRoleColor(char)
+	if RoleESPEnabled then
+		local cached = ResolveRoleFromCache(char)
+		if cached == "Murderer" then
+			return Color3.fromRGB(255,60,60)
+		elseif cached == "Sheriff" then
+			return Color3.fromRGB(80,150,255)
+		end
+		local murderer = GetMurdererV1()
+		local sheriff = GetSheriffV1()
+		if char == murderer then
+			return Color3.fromRGB(255,60,60)
+		elseif char == sheriff then
+			return Color3.fromRGB(80,150,255)
+		end
+	end
+	return Color3.fromRGB(0,255,0)
+end
+local function ApplyChams(char, color)
+	if not char then return end
+	local existing = char:FindFirstChild("ChamsESP")
+	if existing then
+		existing.FillColor = color
+		existing.OutlineColor = color
+		return
+	end
+	local h = Instance.new("Highlight")
+	h.Name = "ChamsESP"
+	h.FillTransparency = 0.75
+	h.OutlineTransparency = 0.25
+	h.FillColor = color
+	h.OutlineColor = color
+	h.Parent = char
+end
+local function CreateGunESP(gun)
+	if not GunESPEnabled then return end
+	if gun:FindFirstChild("GunESP") then return end
+	local highlight = Instance.new("Highlight")
+	highlight.Name = "GunESP"
+	highlight.FillColor = Color3.fromRGB(170,120,255)
+	highlight.FillTransparency = 0.7
+	highlight.OutlineTransparency = 0.2
+	highlight.Parent = gun
+	local billboard = Instance.new("BillboardGui", gun)
+	billboard.Name = "GunESP"
+	billboard.Size = UDim2.new(0,120,0,20)
+	billboard.StudsOffset = Vector3.new(0,2,0)
+	billboard.AlwaysOnTop = true
+	local text = Instance.new("TextLabel", billboard)
+	text.Size = UDim2.new(1,0,1,0)
+	text.BackgroundTransparency = 1
+	text.Text = "Gun Dropped"
+	text.TextColor3 = Color3.fromRGB(210,190,255)
+	text.Font = Enum.Font.GothamBold
+	text.TextScaled = true
+	text.TextStrokeTransparency = 0
+end
+gunDropConn = workspace.DescendantAdded:Connect(function(obj)
+	if obj.Name == "GunDrop" and obj:IsA("BasePart") and GunESPEnabled then
+		CreateGunESP(obj)
+	end
+end)
+local function DoesInputMatchKey(input, keyName)
+	if not keyName then return false end
+	if input.UserInputType == Enum.UserInputType.Keyboard then
+		return input.KeyCode.Name == keyName
+	end
+	return input.UserInputType.Name == keyName
+end
+local function SafeAddKeyPicker(parent, id, props)
+	if parent and type(parent.AddKeyPicker) == "function" then
+		local ok, result = pcall(function()
+			return parent:AddKeyPicker(id, props)
+		end)
+		if ok then
+			return result
+		end
+	end
+	return nil
+end
+local Unloaded = false
+local inputConnection
+local aimbotTask
+local autoFarmTask
+local playerEspTask
+local function ToggleAimbot(state)
+	AimbotEnabled = state
+	SaveAllSettings()
+end
+local function GetClosestTarget()
+	local camera = workspace.CurrentCamera
+	if not camera then return nil end
+	local mousePos = UIS:GetMouseLocation()
+	local best
+	local bestDist = math.huge
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and plr.Character and plr.Character.PrimaryPart then
+			local part = plr.Character:FindFirstChild("Head") or plr.Character:FindFirstChild("HumanoidRootPart")
+			if part and part:IsA("BasePart") then
+				local humanoid = plr.Character:FindFirstChildWhichIsA("Humanoid")
+				if humanoid and humanoid.Health > 0 then
+					if not (AimbotTeamCheck and plr.TeamColor == LocalPlayer.TeamColor) then
+						local screenPos, onScreen = camera:WorldToViewportPoint(part.Position)
+						if onScreen then
+							local dist = (Vector2.new(screenPos.X, screenPos.Y) - Vector2.new(mousePos.X, mousePos.Y)).Magnitude
+							if dist <= AimbotFOV and dist < bestDist then
+								if AimbotVisibleCheck then
+									local rayDir = (part.Position - camera.CFrame.Position)
+									local ray = workspace:Raycast(camera.CFrame.Position, rayDir, RaycastParams.new())
+									if ray and ray.Instance and ray.Instance:IsDescendantOf(plr.Character) then
+										best = part
+										bestDist = dist
+									end
+								else
+									best = part
+									bestDist = dist
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+aimbotTask = task.spawn(function()
+	while true do
+		task.wait(0)
+		if Unloaded then return end
+		if AimbotEnabled then
+			local target = GetClosestTarget()
+			if target and typeof(target) == "Instance" and target:IsA("BasePart") and target.Position then
+				local camera = workspace.CurrentCamera
+				if camera then
+					local lookVector = (target.Position - camera.CFrame.Position).Unit
+					local newCFrame = CFrame.new(camera.CFrame.Position, camera.CFrame.Position + lookVector)
+					camera.CFrame = camera.CFrame:Lerp(newCFrame, 1 / math.max(AimbotSmoothness, 1))
+				end
+			end
+		end
+	end
+end)
+local function GrabGun()
+	local char = LocalPlayer.Character
+	if not char then return end
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	if not hrp then return end
+	local gun = workspace:FindFirstChild("GunDrop", true)
+	if not gun then return end
+	local originalCFrame = hrp.CFrame
+	local target = gun:IsA("BasePart") and gun or gun:FindFirstChildWhichIsA("BasePart")
+	if not target then return end
+	hrp.CFrame = target.CFrame + Vector3.new(0,2,0)
+	task.wait(0.15)
+	hrp.CFrame = originalCFrame
+end
+local function RejoinServer()
+	TeleportService:Teleport(game.PlaceId, LocalPlayer)
+end
+local function ToggleAutoCoinFarm(state)
+	AutoCoinFarmEnabled = state
+	SaveAllSettings()
+	if AutoCoinFarmEnabled then
+		pcall(function()
+			if type(populateCoins) == "function" then
+				populateCoins()
+			end
+			if type(attachDynamicListeners) == "function" then
+				attachDynamicListeners()
+			end
+		end)
+	else
+		pcall(function()
+			if type(cleanupAutofarm) == "function" then
+				cleanupAutofarm()
+			end
+		end)
+	end
+end
+inputConnection = UIS.InputBegan:Connect(function(i, gp)
+	if gp then return end
+	if DoesInputMatchKey(i, AimbotKey) then
+		ToggleAimbot(not AimbotEnabled)
+	end
+	if DoesInputMatchKey(i, AutoCoinFarmKey) then
+		ToggleAutoCoinFarm(not AutoCoinFarmEnabled)
+	end
+	if i.KeyCode == XrayKey then
+		XrayEnabled = not XrayEnabled
+		if XrayEnabled then EnableXray() else DisableXray() end
+		SaveAllSettings()
+	end
+end)
+local function isCoinTouched(coin)
+	return touchedCoins[coin]
+end
+local function markCoinTouched(coin)
+	if not coin then return end
+	touchedCoins[coin] = true
+	RemoveCoinFromBuckets(coin)
+end
+local function setupPositionTracking(coin)
+	if not coin or not coin.Parent then return end
+	if not coin:IsA("BasePart") then return end
+	local ok, lastY = pcall(function() return coin.Position.Y end)
+	if not ok then return end
+	local conn
+	local success, evt = pcall(function()
+		return coin:GetPropertyChangedSignal("Position"):Connect(function()
+			if not coin or not coin.Parent then
+				pcall(markCoinTouched, coin)
+				if conn and conn.Connected then conn:Disconnect() end
+				return
+			end
+			local ok2, y = pcall(function() return coin.Position.Y end)
+			if not ok2 then
+				pcall(markCoinTouched, coin)
+				if conn and conn.Connected then conn:Disconnect() end
+				pcall(function() if coin and coin.Destroy then coin:Destroy() end end)
+				return
+			end
+			if y ~= lastY then
+				pcall(markCoinTouched, coin)
+				if conn and conn.Connected then conn:Disconnect() end
+				pcall(function() if coin and coin.Destroy then coin:Destroy() end end)
+				return
+			end
+		end)
+	end)
+	if success and evt then
+		conn = evt
+		positionChangeConnections[coin] = conn
+	end
+end
+populateCoins = function()
+	local currentMap = GetCurrentMapName()
+	ClearCoinBuckets()
+	local descendants = workspace:GetDescendants()
+	local CHUNK = 200
+	for i = 1, #descendants, CHUNK do
+		if Unloaded or not AutoCoinFarmEnabled then return end
+		for j = i, math.min(i + CHUNK - 1, #descendants) do
+			local v = descendants[j]
+			if IsCoin(v) and CoinMatchesCurrentMap(v, currentMap) then
+				if not isCoinTouched(v) then
+					InsertCoin(v)
+					setupPositionTracking(v)
+				end
+			end
+		end
+		task.wait()
+	end
+end
+local function addCoinDynamic(coin)
+	if not IsCoin(coin) then return end
+	local currentMap = GetCurrentMapName()
+	if not CoinMatchesCurrentMap(coin, currentMap) then return end
+	if isCoinTouched(coin) then return end
+	InsertCoin(coin)
+	setupPositionTracking(coin)
+end
+local function removeCoinDynamic(coin)
+	if not coin then return end
+	markCoinTouched(coin)
+end
+attachDynamicListeners = function()
+	if descendantAddedConn then descendantAddedConn:Disconnect() end
+	if descendantRemovingConn then descendantRemovingConn:Disconnect() end
+	descendantAddedConn = workspace.DescendantAdded:Connect(function(d)
+		if IsCoin(d) then
+			addCoinDynamic(d)
+		end
+	end)
+	descendantRemovingConn = workspace.DescendantRemoving:Connect(function(d)
+		if IsCoin(d) then
+			removeCoinDynamic(d)
+		end
+	end)
+end
+cleanupAutofarm = function()
+	if descendantAddedConn then descendantAddedConn:Disconnect(); descendantAddedConn = nil end
+	if descendantRemovingConn then descendantRemovingConn:Disconnect(); descendantRemovingConn = nil end
+	for coin, conn in pairs(positionChangeConnections) do
+		if conn and conn.Connected then
+			conn:Disconnect()
+		end
+	end
+	table.clear(positionChangeConnections)
+	table.clear(touchedCoins)
+	ClearCoinBuckets()
+end
+local function moveToCoin(coin)
+	if not coin or not coin.Parent then return false end
+	local character = LocalPlayer.Character
+	if not character then return false end
+	local hrp = character:FindFirstChild("HumanoidRootPart")
+	if not hrp then return false end
+	pcall(function()
+		hrp.CFrame = CFrame.new(coin.Position + Vector3.new(0, 2, 0))
+	end)
+	task.wait(0.2)
+	if not coin or not coin.Parent then
+		CollectedCoins = CollectedCoins + 1
+		markCoinTouched(coin)
+		return true
+	end
+	markCoinTouched(coin)
+	return false
+end
+local function AutoCoinFarm()
+	if not AutoCoinFarmEnabled then return end
+	if IsBagFull() then return end
+	if Unloaded then return end
+	populateCoins()
+	while AutoCoinFarmEnabled and not IsBagFull() and not Unloaded do
+		task.wait(0)
+		local character = LocalPlayer.Character
+		if not character then break end
+		local hrp = character:FindFirstChild("HumanoidRootPart")
+		if not hrp then break end
+		local nearbyCoins = QueryNearbyCoins(hrp.Position, CoinCollectionRadius)
+		if #nearbyCoins == 0 then
+			local allCoins = QueryNearbyCoins(hrp.Position, 2000)
+			if #allCoins == 0 then
+				task.wait(2)
+				populateCoins()
+				continue
+			end
+			nearbyCoins = allCoins
+		end
+		local bestCoin, bestDist = nil, math.huge
+		for _, coin in ipairs(nearbyCoins) do
+			if coin and coin.Parent and not isCoinTouched(coin) then
+				local d = (hrp.Position - coin.Position).Magnitude
+				if d < bestDist then
+					bestCoin, bestDist = coin, d
+				end
+			end
+		end
+		if bestCoin then
+			moveToCoin(bestCoin)
+			task.wait(0.2)
+		else
+			task.wait(1)
+			populateCoins()
+		end
+	end
+end
+if autoFarmTask then task.cancel(autoFarmTask) end
+autoFarmTask = task.spawn(function()
+	while task.wait(1) do
+		if Unloaded then return end
+		if AutoCoinFarmEnabled and not IsBagFull() then
+			if not (descendantAddedConn and descendantRemovingConn) then
+				attachDynamicListeners()
+			end
+			pcall(AutoCoinFarm)
+		end
+	end
+end)
+local function UnloadScript()
+	if Unloaded then return end
+	Unloaded = true
+	if inputConnection then
+		inputConnection:Disconnect()
+		inputConnection = nil
+	end
+	if gunDropConn then
+		gunDropConn:Disconnect()
+		gunDropConn = nil
+	end
+	if aimbotTask then
+		task.cancel(aimbotTask)
+		aimbotTask = nil
+	end
+	if autoFarmTask then
+		task.cancel(autoFarmTask)
+		autoFarmTask = nil
+	end
+	if playerEspTask then
+		task.cancel(playerEspTask)
+		playerEspTask = nil
+	end
+	if playerGuiConn then
+		playerGuiConn:Disconnect()
+		playerGuiConn = nil
+	end
+	if characterAddedConn then
+		characterAddedConn:Disconnect()
+		characterAddedConn = nil
+	end
+	if XrayEnabled then
+		DisableXray()
+	end
+	RemoveChamsESP()
+	RemoveGunESP()
+	pcall(cleanupAutofarm)
+end
+playerEspTask = task.spawn(function()
+	while true do
+		task.wait(0.4)
+		if Unloaded then return end
+		if ChamsESPEnabled then
+			for _,player in pairs(Players:GetPlayers()) do
+				if player ~= LocalPlayer and player.Character then
+					local color = GetRoleColor(player.Character)
+					ApplyChams(player.Character, color)
+				end
+			end
+		end
+	end
+end)
+if XrayEnabled then
+	EnableXray()
+end
+local Library = loadstring(game:HttpGet("https://raw.githubusercontent.com/deividcomsono/Obsidian/refs/heads/main/Library.lua"))()
+local Window = Library:CreateWindow({
+	Title = "BASS HUB",
+	Footer = "v1.0.0",
+	Center = true,
+	AutoShow = true,
+})
+local MainTab = Window:AddTab("Main", "home")
+local SettingsTab = Window:AddTab("Settings", "settings")
+local LeftGroupbox = MainTab:AddLeftGroupbox("Features")
+local RightGroupbox = MainTab:AddRightGroupbox("Information")
+local AimbotToggle = LeftGroupbox:AddToggle("AimbotToggle", {
+	Text = "Enable Aimbot",
+	Default = AimbotEnabled,
+	mode = "Toggle",
+	Tooltip = "Toggle the aimbot on/off",
+	Callback = function(Value)
+		ToggleAimbot(Value)
+	end,
+})
+local AimbotKeybind = SafeAddKeyPicker(AimbotToggle, "AimbotKeyBind", {
+	Default = "E",
+	Mode = "Toggle",
+	Text = "AimbotKey",
+	SyncToggleState = true,
+	Callback = function(Value)
+		AimbotKey = Value
+		SaveAllSettings()
+	end,
+})
+local AimbotFOVSlider = LeftGroupbox:AddSlider("AimbotFOV", {
+	Text = "Aimbot FOV",
+	Default = AimbotFOV,
+	Min = 50,
+	Max = 500,
+	Rounding = 0,
+	Suffix = "px",
+	Callback = function(Value)
+		AimbotFOV = Value
+		SaveAllSettings()
+	end,
+})
+local AimbotSmoothnessSlider = LeftGroupbox:AddSlider("AimbotSmoothness", {
+	Text = "Aimbot Smoothness",
+	Default = AimbotSmoothness,
+	Min = 1,
+	Max = 20,
+	Rounding = 0,
+	Callback = function(Value)
+		AimbotSmoothness = Value
+		SaveAllSettings()
+	end,
+})
+local ChamsToggle = LeftGroupbox:AddToggle("ChamsToggle", {
+	Text = "Chams ESP",
+	Default = ChamsESPEnabled,
+	Tooltip = "Highlight player characters",
+	Callback = function(Value)
+		ChamsESPEnabled = Value
+		if not Value then
+			RemoveChamsESP()
+		end
+		SaveAllSettings()
+	end,
+})
+local RoleToggle = LeftGroupbox:AddToggle("RoleToggle", {
+	Text = "Role ESP",
+	Default = RoleESPEnabled,
+	Tooltip = "Color murderer and sheriff",
+	Callback = function(Value)
+		RoleESPEnabled = Value
+		SaveAllSettings()
+	end,
+})
+local GunToggle = LeftGroupbox:AddToggle("GunToggle", {
+	Text = "Gun ESP",
+	Default = GunESPEnabled,
+	Tooltip = "Highlight dropped guns",
+	Callback = function(Value)
+		GunESPEnabled = Value
+		if not Value then
+			RemoveGunESP()
+		end
+		SaveAllSettings()
+	end,
+})
+local XrayToggle = LeftGroupbox:AddToggle("XrayToggle", {
+	Text = "Xray",
+	Default = XrayEnabled,
+	Tooltip = "See parts through walls",
+	Callback = function(Value)
+		XrayEnabled = Value
+		if Value then EnableXray() else DisableXray() end
+		SaveAllSettings()
+	end,
+})
+local AutoFarmToggle = LeftGroupbox:AddToggle("AutoFarmToggle", {
+	Text = "Auto Coin Farm",
+	Default = AutoCoinFarmEnabled,
+    Numeric = false,
+    Finished = true,
+	Tooltip = "Automatically collect coins",
+	Callback = function(Value)
+		ToggleAutoCoinFarm(Value)
+        print("Input updated:", Value)
+	end,
+})
+local AutoFarmKeybind = SafeAddKeyPicker(AutoFarmToggle, "AutoFarmKeybind", {
+	Default = "C",
+	Mode = "Toggle",
+	Text = "Farm Key",
+	SyncToggleState = true,
+	Callback = function(Value)
+		AutoCoinFarmKey = Value
+		SaveAllSettings()
+	end,
+})
+local FovCircle = nil
+local function createFovCircle()
+	if FovCircle then return end
+	FovCircle = Drawing.new("Circle")
+	FovCircle.Visible = false
+	FovCircle.Color = Color3.fromRGB(255, 255, 255)
+	FovCircle.Thickness = 1
+	FovCircle.Radius = AimbotFOV
+	FovCircle.Filled = false
+	FovCircle.NumSides = 64
+end
+local function UpdateFOVCircle()
+	if not FovCircle then return end
+	if not AimbotFOVDraw then
+		if FovCircle.Visible then FovCircle.Visible = false end
+		return
+	end
+	local mousePosition = UIS:GetMouseLocation()
+	FovCircle.Position = Vector2.new(mousePosition.X, mousePosition.Y)
+	FovCircle.Radius = AimbotFOV
+	if not FovCircle.Visible then FovCircle.Visible = true end
+end
+local FOVCircleToggle = LeftGroupbox:AddToggle("FOVCircleToggle", {
+	Text = "Show Aimbot FOV",
+	Default = AimbotFOVDraw,
+	Tooltip = "Toggles the aimbot's field of view circle on screen",
+	Callback = function(Value)
+		AimbotFOVDraw = Value
+		SaveAllSettings()
+	end,
+})
+createFovCircle()
+RunService.RenderStepped:Connect(UpdateFOVCircle)
+local CoinRadiusSlider = LeftGroupbox:AddSlider("CoinRadius", {
+	Text = "Coin Collection Radius",
+	Default = CoinCollectionRadius,
+	Min = 5,
+	Max = 50,
+	Rounding = 0,
+	Suffix = " studs",
+	Callback = function(Value)
+		CoinCollectionRadius = Value
+		SaveAllSettings()
+	end,
+})
+local CoinBagSlider = LeftGroupbox:AddSlider("CoinBagCapacity", {
+	Text = "Coin Bag Capacity",
+	Default = CoinBagCapacity,
+	Min = 10,
+	Max = 200,
+	Rounding = 0,
+	Callback = function(Value)
+		CoinBagCapacity = Value
+		SaveAllSettings()
+	end,
+})
+local PickupMethodDropdown = LeftGroupbox:AddDropdown("PickupMethod", {
+	Values = {"Tween", "Teleport"},
+	Default = UseTeleport and 2 or 1,
+	Text = "Coin Pickup Method",
+	Callback = function(Value)
+		UseTeleport = (Value == "Teleport")
+		SaveAllSettings()
+	end,
+})
+local GrabGunButton = LeftGroupbox:AddButton({
+	Text = "Grab Gun",
+	Func = GrabGun,
+})
+local RejoinButton = LeftGroupbox:AddButton({
+	Text = "Rejoin Server",
+	Func = RejoinServer,
+})
+local UnloadButton = LeftGroupbox:AddButton({
+	Text = "Unload Script",
+	Func = UnloadScript,
+})
+RightGroupbox:AddLabel("Welcome to MM2 script integration.")
+RightGroupbox:AddLabel("Aimbot Key: " .. tostring(AimbotKey))
+RightGroupbox:AddLabel("Farm Key: " .. tostring(AutoCoinFarmKey))
+local BagLabel = RightGroupbox:AddLabel("Bag: 0/" .. tostring(CoinBagCapacity))
+local MyTabbox = SettingsTab:AddLeftTabbox("Settings")
+local ConfigTab = MyTabbox:AddTab("Config")
+local ThemeTab = MyTabbox:AddTab("Theme")
+ConfigTab:AddButton({
+	Text = "Save Config",
+	Func = function()
+		SaveAllSettings()
+		Library:Notify("Config saved!")
+	end,
+})
+ConfigTab:AddButton({
+	Text = "Reset Bag",
+	Func = function()
+		ResetCollectedCoins()
+		Library:Notify("Coin bag reset")
+	end,
+})
+local function UpdateBagLabel()
+	if not BagLabel then return end
+	local txt = "Bag: " .. tostring(CollectedCoins) .. "/" .. tostring(CoinBagCapacity)
+	pcall(function()
+		if type(BagLabel) == "table" and type(BagLabel.Set) == "function" then
+			BagLabel:Set(txt)
+		elseif type(BagLabel.SetText) == "function" then
+			BagLabel:SetText(txt)
+		else
+			BagLabel.Text = txt
+		end
+	end)
+end
+task.spawn(function()
+	while task.wait(0.5) do
+		if Unloaded then return end
+		UpdateBagLabel()
+	end
+end)
+local MyColorPicker = ThemeTab:AddColorPicker("MyColorPicker", {
+	Default = Color3.fromRGB(255, 0, 0),
+	Title = "UI Color",
+	Callback = function(Value)
+		Library.Scheme.AccentColor = Value
+		Library:UpdateColorsUsingRegistry()
+	end,
+}) 

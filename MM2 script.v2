@@ -1097,11 +1097,3 @@ task.spawn(function()
 		UpdateBagLabel()
 	end
 end)
-local MyColorPicker = ThemeTab:AddColorPicker("MyColorPicker", {
-	Default = Color3.fromRGB(255, 0, 0),
-	Title = "UI Color",
-	Callback = function(Value)
-		Library.Scheme.AccentColor = Value
-		Library:UpdateColorsUsingRegistry()
-	end,
-}) 
